@@ -129,6 +129,13 @@ public:
         return take(count) != nullptr;
     }
 
+    /// Mark the input malformed. For a decoder that finds a declared size it cannot honour: the
+    /// failure must be sticky, so the caller sees "not ok" instead of a short result that happens
+    /// to end exactly at the end of the buffer.
+    void fail() {
+        ok_ = false;
+    }
+
 private:
     const std::uint8_t* take(std::size_t count) {
         if (!ok_ || count > size_ - pos_) {

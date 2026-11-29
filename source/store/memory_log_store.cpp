@@ -113,11 +113,12 @@ std::optional<std::size_t> MemoryLogStore::truncate_before(const LogKey& key, Se
         return 0;
     }
     auto& records = it->second;
-    std::size_t dropped = 0;
-    while (!records.empty() && records.front().seq < first_kept) {
-        records.erase(records.begin());
-        ++dropped;
-    }
+    // One erase of the whole prefix: erasing from the front one record at a time is quadratic in
+    // the size of the log, which is exactly the size retention is asked to deal with.
+    const auto end = std::ranges::find_if(records,
+                                          [&](const Record& r) { return r.seq >= first_kept; });
+    const auto dropped = static_cast<std::size_t>(end - records.begin());
+    records.erase(records.begin(), end);
     return dropped;
 }
 

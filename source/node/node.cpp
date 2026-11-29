@@ -3,6 +3,7 @@
 #include <mosaic/proto/codec.h>
 
 #include <algorithm>
+#include <limits>
 
 using std::greater;
 using std::make_unique;
@@ -115,18 +116,30 @@ Node::RetentionOutcome Node::retain(const Signer& signer, uint64_t now_ms) {
         if (!head || *head == 0) {
             continue;
         }
-        // The first record kept: `keep_min` records survive, everything before this may go. (The
-        // +1 is what makes it exactly the floor rather than one more than asked for.)
-        Seq candidate = 0;
-        if (static_cast<uint64_t>(*head) + 1 > config_.retention_keep_min) {
-            candidate = *head + 1 - static_cast<Seq>(config_.retention_keep_min);
+        // The first record still held: 0, or the one after the last checkpoint if an earlier run
+        // already dropped a prefix.
+        const Seq first_held = first_held_seq(store_, key);
+
+        // The first record kept. `keep_min` bounds it from above: that many records survive. (The
+        // +1 is what makes it exactly the floor rather than one more than asked for.) The head
+        // always survives, whatever the policy says: a log with no records has no head, and a
+        // writer with no head starts again at sequence 0 - forking its own log.
+        Seq candidate = *head;
+        if (config_.retention_keep_min != 0) {
+            candidate = static_cast<uint64_t>(*head) + 1 > config_.retention_keep_min
+                            ? *head + 1 - static_cast<Seq>(config_.retention_keep_min)
+                            : 0;
         }
         if (config_.retention_max_age_ms != 0) {
-            // Walk back while the records are still too young, with a bound so one call cannot turn
-            // into a scan of the whole log.
+            // Age only ever narrows what goes: walk forward from the oldest held record while it is
+            // older than the limit, and keep everything from the first young one. Walking forward
+            // means a spent budget errs towards keeping, and a record whose timestamp is younger
+            // than an older neighbour stops the walk rather than being dropped behind it. Bounded,
+            // so one call cannot turn into a scan of the whole log; the next run carries on.
+            Seq first_young = first_held;
             int budget = 1024;
-            while (candidate > 0 && budget-- > 0) {
-                const auto at = store_.get(key, candidate - 1);
+            while (first_young < candidate && budget-- > 0) {
+                const auto at = store_.get(key, first_young);
                 if (!at) {
                     break;
                 }
@@ -134,10 +147,11 @@ Node::RetentionOutcome Node::retain(const Signer& signer, uint64_t now_ms) {
                 if (age <= config_.retention_max_age_ms) {
                     break;
                 }
-                --candidate;
+                ++first_young;
             }
+            candidate = min(candidate, first_young);
         }
-        if (candidate == 0) {
+        if (candidate <= first_held) {
             continue;  // nothing old enough, or nothing beyond the floor
         }
 
@@ -186,6 +200,12 @@ Node::RetentionOutcome Node::retain(const Signer& signer, uint64_t now_ms) {
 }
 
 bool Node::follow(const string& pattern) {
+    // Idempotent: following what we already follow changes nothing. Without this every call added
+    // another matcher subscription and another transport subscription - and the job worker follows
+    // a reply channel per request, so a busy service grew both without bound.
+    if (std::ranges::find(patterns_, pattern) != patterns_.end()) {
+        return true;
+    }
     if (!following_.add(pattern)) {
         return false;
     }
@@ -519,8 +539,11 @@ void Node::request_fetch(const LogKey& key, const NodeId& peer, uint64_t now_ms)
         return;  // a request for this range is already in flight
     }
 
-    const auto wanted =
-        static_cast<uint32_t>(min<Seq>(known->second - from + 1, config_.fetch_batch));
+    // `known - from + 1` wraps to zero for a head of UINT64_MAX from an empty log, which would ask
+    // for nothing forever; compare before adding.
+    const Seq beyond = known->second - from;  // records missing, minus one: no overflow here
+    const auto wanted = static_cast<uint32_t>(
+        beyond >= config_.fetch_batch ? Seq{config_.fetch_batch} : beyond + 1);
     const auto granted = credits_for(peer).take_up_to(wanted);
     if (granted == 0) {
         ++counters_.credit_drops;
@@ -600,10 +623,17 @@ vector<LogKey> Node::retention_shortfalls() const {
 
 void Node::handle_ack(const NodeId& from, const AckMsg& ack) {
     ++counters_.acks_received;
+    // Only a log we hold can be acknowledged, and nothing beyond its head: an acknowledgement for
+    // an unknown log would grow this table without bound, and one past the head would claim
+    // replicas hold records that do not exist yet.
+    const auto head = store_.head_seq(ack.key);
+    if (!head) {
+        return;
+    }
     auto& known = acked_[{ack.key, from}];
     // Idempotent and monotonic: a duplicate or stale acknowledgement can never regress or double
     // count.
-    known = max(known, ack.seq);
+    known = max(known, min(ack.seq, *head));
     advance_retention(ack.key);
 }
 
@@ -631,6 +661,7 @@ void Node::advance_retention(const LogKey& key) {
         std::ranges::sort(acks, greater<>());
         candidate = max(candidate, acks[config_.min_replicas - 1]);
     }
+    candidate = min(candidate, *head);  // never released beyond what exists
     released_through_[key] = candidate;
 
     // Released means "no longer waiting", not "deleted": the store keeps the record.
@@ -685,6 +716,13 @@ void Node::handle_get_heads(const NodeId& from, const GetHeadsMsg& request, uint
 }
 
 void Node::handle_direct_head(const NodeId& from, const DirectHeadMsg& head, uint64_t now_ms) {
+    // The same gates as a broadcast head: a direct answer is no more trustworthy than one.
+    if (!accept_payload(from)) {
+        return;
+    }
+    if (unauthorized_logs_.contains(head.key)) {
+        return;
+    }
     if (!following_.matches_any(head.key.channel)) {
         return;
     }
@@ -697,7 +735,11 @@ void Node::handle_direct_head(const NodeId& from, const DirectHeadMsg& head, uin
 
 void Node::handle_credit(const NodeId& from, const CreditMsg& credit) {
     live_credit_enabled_[from] = true;
-    live_credits_.try_emplace(from, credit.credits * 4, credit.credits)
+    // Four grants' worth of headroom, computed wide: `credits * 4` in 32 bits wraps for a large
+    // grant and would leave a window smaller than the grant itself.
+    const auto capacity = static_cast<uint32_t>(
+        min<uint64_t>(uint64_t{credit.credits} * 4, std::numeric_limits<uint32_t>::max()));
+    live_credits_.try_emplace(from, capacity, credit.credits)
         .first->second.grant(credit.credits);
 }
 
@@ -1278,7 +1320,7 @@ bool Node::unfollow(const string& pattern) {
     if (!following_.remove_pattern(pattern)) {
         return false;
     }
-    std::erase(patterns_, pattern);  // C++20: erase-remove in one call
+    std::erase(patterns_, pattern);  // follow() keeps one copy per pattern
     return true;
 }
 

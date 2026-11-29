@@ -122,7 +122,9 @@ optional<Keystore> load_keystore(const string& path) {
 
 optional<CurveIdentity> curve_identity_from_keystore(const Keystore& keystore) {
 #ifdef MOSAIC_HAS_SODIUM
-    if (!valid_sizes(keystore)) {
+    // libsodium must be initialised before use; this path can run before anything else in the
+    // process touched it (a daemon that loads its key and starts CURVE). Idempotent.
+    if (!valid_sizes(keystore) || sodium_init() < 0) {
         return nullopt;
     }
     constexpr size_t kCurveKeyBytes = 32;  // curve25519 public and secret are both 32 bytes
@@ -132,12 +134,14 @@ optional<CurveIdentity> curve_identity_from_keystore(const Keystore& keystore) {
 
     unsigned char curve_public[kCurveKeyBytes] = {};
     if (crypto_scalarmult_base(curve_public, curve_secret) != 0) {
+        sodium_memzero(curve_secret, sizeof curve_secret);
         return nullopt;
     }
 
     CurveIdentity identity;
     identity.public_z85 = z85_encode(curve_public, kCurveKeyBytes);
     identity.secret_z85 = z85_encode(curve_secret, kCurveKeyBytes);
+    sodium_memzero(curve_secret, sizeof curve_secret);  // the copy that matters is the z85 one
     if (identity.public_z85.empty() || identity.secret_z85.empty()) {
         return nullopt;
     }

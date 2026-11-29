@@ -205,7 +205,7 @@ public:
     }
 
     /// Start following channels matching `pattern` (see Matcher). Returns false for an invalid
-    /// pattern.
+    /// pattern. Idempotent: following a pattern already followed changes nothing and returns true.
     bool follow(const std::string& pattern);
 
     /// Stop following a pattern. Records on matching channels are no longer stored or delivered.

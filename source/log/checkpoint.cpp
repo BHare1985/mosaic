@@ -2,6 +2,7 @@
 #include <mosaic/log/checkpoint.h>
 
 #include <cstdint>
+#include <limits>
 
 using std::nullopt;
 using std::optional;
@@ -80,6 +81,29 @@ bool verify_checkpoint(const Checkpoint& checkpoint, const Verifier& verifier) {
         return false;  // an algorithm this build cannot compute is indistinguishable from a forgery
     }
     return verifier.verify(checkpoint.key.writer, *digest, checkpoint.sig);
+}
+
+optional<Checkpoint> stored_checkpoint(const LogStore& store, const LogKey& key) {
+    const auto blob = store.checkpoint(key);
+    if (!blob) {
+        return nullopt;
+    }
+    auto checkpoint = decode_checkpoint(*blob);
+    if (!checkpoint || checkpoint->key != key) {
+        return nullopt;
+    }
+    return checkpoint;
+}
+
+Seq first_held_seq(const LogStore& store, const LogKey& key) {
+    if (store.get(key, 0)) {
+        return 0;  // nothing dropped, whatever a checkpoint says
+    }
+    const auto checkpoint = stored_checkpoint(store, key);
+    if (!checkpoint || checkpoint->seq == std::numeric_limits<Seq>::max()) {
+        return 0;
+    }
+    return checkpoint->seq + 1;
 }
 
 }  // namespace mosaic

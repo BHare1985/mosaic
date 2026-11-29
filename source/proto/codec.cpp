@@ -38,6 +38,7 @@ vector<string> get_patterns(ByteReader& reader) {
     // A hostile count is bounded by the bytes actually present: each entry needs at least its u32
     // length prefix, so asking the reader for them fails long before anything is allocated.
     if (count > reader.remaining() / 4) {
+        reader.fail();  // a list that cannot be there is malformed, never "an empty list"
         return patterns;
     }
     patterns.reserve(count);

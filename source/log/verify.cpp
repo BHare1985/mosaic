@@ -1,5 +1,8 @@
 #include <mosaic/core/record.h>
+#include <mosaic/log/checkpoint.h>
 #include <mosaic/log/verify.h>
+
+#include <limits>
 
 namespace mosaic {
 
@@ -14,9 +17,30 @@ VerifyReport verify_store(const LogStore& store, const Verifier& verifier) {
             return report;
         }
 
-        Seq expected = 0;
+        // A log retention has pruned starts after its checkpoint, and its first record links to
+        // the hash the checkpoint names. The checkpoint is the writer's own signed statement, so
+        // it is verified like a record: an unsigned or foreign one anchors nothing.
+        Seq expected = first_held_seq(store, key);
         Hash previous{};
-        for (const auto& record : store.read(key, 0, *head + 1)) {
+        if (expected != 0) {
+            const auto checkpoint = stored_checkpoint(store, key);
+            if (!checkpoint || !verify_checkpoint(*checkpoint, verifier)) {
+                report.failure = VerifyFailure{
+                    .key = key, .seq = expected, .reason = "checkpoint does not verify"};
+                return report;
+            }
+            previous = checkpoint->hash;
+        }
+        if (expected > *head) {
+            report.failure = VerifyFailure{
+                .key = key, .seq = expected, .reason = "checkpoint is beyond the head"};
+            return report;
+        }
+        const auto span = *head - expected;
+        const auto count = span >= std::numeric_limits<std::size_t>::max()
+                               ? std::numeric_limits<std::size_t>::max()
+                               : static_cast<std::size_t>(span) + 1;
+        for (const auto& record : store.read(key, expected, count)) {
             if (record.seq != expected) {
                 report.failure =
                     VerifyFailure{.key = key,

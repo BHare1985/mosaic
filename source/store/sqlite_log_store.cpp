@@ -1,6 +1,8 @@
 #include <mosaic/proto/codec.h>
 #include <mosaic/store/sqlite_log_store.h>
 
+#include <algorithm>
+#include <limits>
 #include <map>
 #include <sqlite3.h>
 
@@ -321,9 +323,12 @@ optional<Record> SqliteLogStore::get(const LogKey& key, Seq seq) const {
 
 vector<Record> SqliteLogStore::read(const LogKey& key, Seq from, size_t count) const {
     vector<Record> records;
-    if (count == 0) {
+    // Sequences are stored as SQLite's signed 64-bit integers: a `from` beyond that range would
+    // bind as a negative number and match every record from the start of the log.
+    if (count == 0 || from > static_cast<Seq>(std::numeric_limits<int64_t>::max())) {
         return records;
     }
+    count = std::min<size_t>(count, static_cast<size_t>(std::numeric_limits<int64_t>::max()));
     Statement statement(impl_->db, "SELECT blob FROM records WHERE writer = ?1 AND channel = ?2 "
                                    "AND seq >= ?3 ORDER BY seq LIMIT ?4");
     if (!statement.ok()) {
@@ -339,6 +344,11 @@ vector<Record> SqliteLogStore::read(const LogKey& key, Seq from, size_t count) c
                         sqlite3_column_bytes(statement.handle, 0));
         if (!record) {
             break;  // damaged tail: everything after it is untrustworthy, so stop here
+        }
+        // The contract is a run *starting at* `from`, as every other backend gives: a prefix dropped
+        // by retention, or a hole, ends the run rather than silently starting it elsewhere.
+        if (record->seq != from + records.size()) {
+            break;
         }
         records.push_back(*record);
     }

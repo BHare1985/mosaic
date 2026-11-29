@@ -14,6 +14,7 @@
 
 #include <mosaic/core/crypto.h>
 #include <mosaic/core/record.h>
+#include <mosaic/store/log_store.h>
 
 #include <cstdint>
 #include <optional>
@@ -49,5 +50,14 @@ Checkpoint sign_checkpoint(Checkpoint checkpoint, const Signer& signer);
 
 /// Does this checkpoint's signature verify, and does it name the log and sequence it claims?
 bool verify_checkpoint(const Checkpoint& checkpoint, const Verifier& verifier);
+
+/// The checkpoint `store` keeps for `key`, decoded, when it names that log. Signature not checked:
+/// a caller that is about to believe it calls verify_checkpoint.
+std::optional<Checkpoint> stored_checkpoint(const LogStore& store, const LogKey& key);
+
+/// The sequence of the oldest record `store` still holds for `key`: 0 for a log retention has not
+/// touched, or the record after the stored checkpoint once a prefix has been dropped. A scan that
+/// wants "every record" starts here, because a read from 0 of a pruned log returns nothing.
+Seq first_held_seq(const LogStore& store, const LogKey& key);
 
 }  // namespace mosaic

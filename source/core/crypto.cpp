@@ -137,10 +137,24 @@ optional<Hash> hash_with(HashAlgo algo, const Bytes& data) {
 
 #ifdef MOSAIC_HAS_SODIUM
 
+namespace {
+/// libsodium must be initialised before any of its functions is used: it picks the fastest
+/// implementations and seeds the random source. Idempotent and thread-safe on its side; the static
+/// makes it once per process here. A failure leaves the primitives unusable, so every caller fails
+/// closed on it.
+bool sodium_ready() {
+    static const bool ready = sodium_init() >= 0;
+    return ready;
+}
+}  // namespace
+
 // BLAKE2b with a 32-byte digest, so it fits the same Hash type as SHA-256. The algorithm is stamped
 // into the record, so changing this default never invalidates an existing log.
 Hash Blake2bHasher::hash(const Bytes& data) const {
     Hash out;
+    if (!sodium_ready()) {
+        return out;  // unreachable in practice; a zero digest matches nothing that was signed
+    }
     crypto_generichash(out.bytes.data(), out.bytes.size(), data.data(), data.size(), nullptr, 0);
     return out;
 }
@@ -149,6 +163,11 @@ Ed25519Signer::Ed25519Signer(Bytes public_key, Bytes secret_key)
     : public_key_(std::move(public_key)), secret_key_(std::move(secret_key)) {}
 
 Bytes Ed25519Signer::sign(const Hash& record_hash) const {
+    // A key of the wrong size would make libsodium read past the buffer. An empty signature is
+    // what an unusable signer produces: it never verifies, so nothing is believed on its account.
+    if (!sodium_ready() || secret_key_.size() != crypto_sign_SECRETKEYBYTES) {
+        return {};
+    }
     Bytes signature(crypto_sign_BYTES, 0);
     unsigned long long length = 0;
     crypto_sign_detached(signature.data(), &length, record_hash.bytes.data(),
@@ -164,7 +183,7 @@ bool Ed25519Verifier::verify(const WriterId& writer, const Hash& record_hash,
     if (!public_key || public_key->size() != crypto_sign_PUBLICKEYBYTES) {
         return false;
     }
-    if (signature.size() != crypto_sign_BYTES) {
+    if (signature.size() != crypto_sign_BYTES || !sodium_ready()) {
         return false;
     }
     return crypto_sign_verify_detached(signature.data(), record_hash.bytes.data(),
@@ -172,6 +191,9 @@ bool Ed25519Verifier::verify(const WriterId& writer, const Hash& record_hash,
 }
 
 optional<pair<Bytes, Bytes>> ed25519_generate() {
+    if (!sodium_ready()) {
+        return nullopt;  // no seeded random source: no key is better than a predictable one
+    }
     Bytes public_key(crypto_sign_PUBLICKEYBYTES, 0);
     Bytes secret_key(crypto_sign_SECRETKEYBYTES, 0);
     if (crypto_sign_keypair(public_key.data(), secret_key.data()) != 0) {

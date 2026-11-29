@@ -1,4 +1,5 @@
 #include <mosaic/jobs/runtime.h>
+#include <mosaic/log/checkpoint.h>
 
 #include <algorithm>
 
@@ -186,7 +187,13 @@ size_t JobRequester::resume(const Signer& signer, uint64_t now_ms) {
         if (!head) {
             continue;
         }
-        for (const auto& record : store_.read(key, 0, *head + 1)) {
+        // From the oldest record still held: a pruned log has nothing at 0 (see first_held_seq).
+        const auto first = first_held_seq(store_, key);
+        if (first > *head) {
+            continue;
+        }
+        for (const auto& record :
+             store_.read(key, first, static_cast<std::size_t>(*head - first) + 1)) {
             if (record.content_type != kJobRequestContentType) {
                 continue;
             }

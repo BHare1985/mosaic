@@ -1,3 +1,4 @@
+#include <mosaic/log/checkpoint.h>
 #include <mosaic/log/rotation.h>
 
 #include <algorithm>
@@ -23,7 +24,12 @@ std::optional<RotationLink> latest_link(const RotationChain& chain, const LogSto
     }
     // Scan the log from the first record: links are rare, and a store read per record is the price
     // of not trusting a cache that a restart would empty anyway.
-    const auto records = store.read(key, 0, static_cast<std::size_t>(*head) + 1);
+    // From the oldest record still held: a log retention has pruned has nothing at 0.
+    const auto first = first_held_seq(store, key);
+    if (first > *head) {
+        return std::nullopt;
+    }
+    const auto records = store.read(key, first, static_cast<std::size_t>(*head - first) + 1);
     for (const auto& record : records) {
         if (record.content_type != kRotationContentType) {
             continue;

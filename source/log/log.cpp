@@ -46,7 +46,10 @@ optional<Head> LogWriter::head() const {
     if (!last) {
         return nullopt;  // the store claims a head it cannot serve: no head rather than a crash
     }
-    return Head{.seq = *seq, .hash = record_hash(*last, hasher_)};
+    // Hash under the algorithm the stored record names, not this writer's current one: a log
+    // written under a previous default must keep linking to what it actually hashed to, or the
+    // first record after a restart would be a self-inflicted fork.
+    return Head{.seq = *seq, .hash = record_hash_tagged(*last).value_or(record_hash(*last, hasher_))};
 }
 
 Record LogWriter::append(string content_type, Bytes payload, uint64_t timestamp_ms) {
@@ -78,7 +81,9 @@ optional<Head> ReplicaLog::head(const LogKey& key) const {
     if (!last) {
         return nullopt;  // a head the store cannot serve is no head at all
     }
-    return Head{.seq = *seq, .hash = record_hash(*last, hasher_)};
+    // The record's own algorithm, as ingest uses: the head a peer compares against is the hash the
+    // next record links to.
+    return Head{.seq = *seq, .hash = record_hash_tagged(*last).value_or(record_hash(*last, hasher_))};
 }
 
 IngestResult ReplicaLog::ingest(const Record& record) {
@@ -99,9 +104,15 @@ IngestResult ReplicaLog::ingest(const Record& record) {
 
     if (record.seq < next) {
         const auto existing = store_.get(key, record.seq);
-        const auto existing_hash = existing ? record_hash_tagged(*existing) : nullopt;
+        auto existing_hash = existing ? record_hash_tagged(*existing) : nullopt;
+        if (!existing && origin_) {
+            existing_hash = origin_(key, record.seq);  // dropped by retention, named by a checkpoint
+        }
         if (!existing_hash) {
-            return IngestResult::Fork;
+            // Behind our head but no longer held (retention dropped it) and nothing says what it
+            // was: there is nothing to compare and nothing to store. Claiming a fork here would
+            // raise an alarm with no evidence behind it.
+            return existing ? IngestResult::Fork : IngestResult::Duplicate;
         }
         if (*existing_hash == hash) {
             return IngestResult::Duplicate;
@@ -159,12 +170,17 @@ vector<IngestResult> ReplicaLog::ingest_batch(const vector<Record>& records) {
         std::ranges::stable_sort(
             indexes, [&](size_t a, size_t b) { return records[a].seq < records[b].seq; });
 
-        Seq next = store_.head_seq(key) ? *store_.head_seq(key) + 1 : 0;
+        const auto head = store_.head_seq(key);
+        Seq next = head ? *head + 1 : 0;
         std::optional<Hash> last_hash;
-        if (const auto head = store_.head_seq(key)) {
+        if (head) {
             if (const auto previous = store_.get(key, *head); previous) {
                 last_hash = record_hash_tagged(*previous);
             }
+        }
+        // As in ingest(): a predecessor dropped by retention is still known through a checkpoint.
+        if (!last_hash && origin_ && next > 0) {
+            last_hash = origin_(key, next - 1);
         }
 
         vector<Record> run;
@@ -198,7 +214,12 @@ vector<IngestResult> ReplicaLog::ingest_batch(const vector<Record>& records) {
                     existing_hash = record_hash_tagged(*existing);
                 }
                 const auto existing = store_.get(key, record.seq);
-                if (existing_hash && *existing_hash == *tagged) {
+                if (!existing_hash && !existing && origin_) {
+                    existing_hash = origin_(key, record.seq);
+                }
+                if ((existing_hash && *existing_hash == *tagged) || (!existing_hash && !existing)) {
+                    // Equal to what we hold, or behind the head and dropped by retention with
+                    // nothing left to compare against: either way there is nothing to do.
                     outcomes[index] = IngestResult::Duplicate;
                     continue;  // a duplicate does not stop the run
                 }
